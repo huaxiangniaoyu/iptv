@@ -368,6 +368,8 @@ check('relay 全代理兼容声明只接受布尔值', () => {
   assert.throws(() => validateModule({ ...base, relayProxyCompatible: 'yes' }), /必须是布尔值/)
   validateModule({ ...base, relayProxyCompatible: true })
   validateModule({ ...base, relayProxyCompatible: false })
+  assert.throws(() => validateModule({ ...base, compatRelay: 1 }), /compatRelay 必须是布尔值/)
+  validateModule({ ...base, compatRelay: true })
 })
 
 check('市县台声明（county）：只接受布尔值，声明了就得默认关、不带分类', () => {
@@ -1036,9 +1038,11 @@ try {
   check('★ 要登录的模块都声明凭证失效怎么办，并能让后台提醒中心知道（ADD-CHANNELS.md「登录凭证」）', () => {
     // 凭证一定会过期：能降级就降级接着播，播不了的频道照留，两种都必须让后台提醒中心知道。
     // 新加的模块只要有 secret 字段或浏览器登录，就会被这里拦下来要求补齐。
-    const needsLogin = m => (m.configSchema || []).some(field => field.secret) || typeof m.browserLoginFlow?.start === 'function'
+    // YouTube 的账号 Cookie 单独存文件、不在 configSchema 里，前两条认不出来，靠它自己声明的 credentialCheck 进名单
+    const needsLogin = m => (m.configSchema || []).some(field => field.secret) || typeof m.browserLoginFlow?.start === 'function' || Boolean(m.credentialCheck)
     const loginModules = listModules().filter(needsLogin)
-    assert.ok(loginModules.length >= 6, '至少凤凰、四川、咪咕、B 站、央视频、北京')
+    assert.ok(loginModules.length >= 7, '至少凤凰、四川、咪咕、B 站、央视频、北京、YouTube')
+    assert.ok(loginModules.some(m => m.id === 'youtube-live'), 'YouTube 能导入账号 Cookie，同样要声明 credentialCheck')
     const admin = readFileSync(new URL('../web/admin.html', import.meta.url), 'utf8')
     for (const m of loginModules) {
       const c = m.credentialCheck
@@ -1046,6 +1050,11 @@ try {
       assert.ok(c.refresh === true || c.playback === true, `${m.id} 刷新时和播放时都不检查凭证，失效了后台无从得知`)
       assert.ok(typeof c.degrade === 'string' && c.degrade.trim(), `${m.id} 没写凭证失效后播放怎么办`)
       if (c.playback) assert.equal(typeof m.credentialRejected, 'function', `${m.id} 声明播放时检查，却没实现 credentialRejected(config)`)
+      // YouTube 的账号徽标由 Cookie 状态接口驱动，接口返回的 rejected 就是模块的 credentialRejected()
+      if (m.helper === 'youtube-subscriptions') {
+        assert.match(admin, /result\.rejected \? '⚠️ Cookie 已失效/, 'YouTube 的账号徽标没跟着 Cookie 失效变')
+        continue
+      }
       // 登录徽标跟着失效状态变（央视频的徽标由后台实时检查登录态驱动，不在此列）
       if (m.helper && m.helper !== 'yangshipin-login') {
         const start = admin.indexOf(`if (key === '${m.helper}')`)
@@ -2464,7 +2473,7 @@ await checkAsync('斗鱼一起看：去掉跨区推荐、改播和低人气房�
   assert.deepEqual((await douyu.fetch({ ...config, minHeat: 65000 }, ctx)).groups, [])
 })
 
-await checkAsync('斗鱼：模块抓取分类热门房间，播放时匿名刷新短效 HLS 并要求清单中继', async () => {
+await checkAsync('斗鱼：模块抓取分类热门房间，播放时匿名刷新短效 HLS，302 给播放器自己取清单（issue #260）', async () => {
   clearDouyuResolveCache()
   const config = resolveConfig(douyu, { topAreas: '网游竞技' })
   const fetched = await douyu.fetch(config, { fetchImpl: async url => {
@@ -2474,7 +2483,11 @@ await checkAsync('斗鱼：模块抓取分类热门房间，播放时匿名刷�
   assert.equal(fetched.groups[0].name, '斗鱼')
   assert.equal(fetched.groups[0].dataList.length, 1, '默认 10 万人气应过滤第二条')
   assert.equal(fetched.groups[0].dataList[0].deferredRef, 'douyu-9999')
-  assert.equal(fetched.groups[0].dataList[0].relayHls, true)
+  // 华为云 CDN 把子清单绑在取主清单的边缘节点上：本机代取会让播放器去服务器所在运营商的节点拉分片
+  assert.equal(fetched.groups[0].dataList[0].relayHls, undefined, '频道写成 ${replace}/douyu-<房间>，不走 /relay/')
+  assert.equal(fetched.groups[0].dataList[0].proxyHls, undefined)
+  assert.equal(douyu.compatRelay, true, '兼容版订阅的播放器不跟随 302，仍由本机取清单')
+  assert.equal(douyu.catalogVersion, 1, '旧磁盘缓存里带 relayHls，升级后要重抓')
   assert.equal(fetched.groups[0].dataList[0].opts, undefined, 'LunaTV 导入时 EXTINF 后必须紧跟地址')
 
   let calls = 0
@@ -2506,7 +2519,7 @@ await checkAsync('斗鱼：模块抓取分类热门房间，播放时匿名刷�
   })
   assert.equal(resolved.url, 'https://openhls-hw.douyucdn2.cn/live/test_2000.m3u8?txSecret=abc')
   assert.match(resolved.desc, /超清地址获取成功/)
-  assert.equal(resolved.relayHls, true)
+  assert.equal(resolved.relayHls, undefined, '旧无后缀地址也 302，不由本机取清单')
   assert.equal(resolved.upstreamHeaders.Referer, 'https://m.douyu.com/')
 })
 
